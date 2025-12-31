@@ -12,6 +12,7 @@ hwpdoc.py — 한글(HWPX) 문서 자동 작성 엔진 v1.0
   python hwpdoc.py build   양식.hwpx 개요.txt -o 결과.hwpx  개요대로 같은 디자인의 새 문서 만들기
   python hwpdoc.py slots   양식.hwpx                        칸 목록 보기(신청서·서식 칸 채우기용)
   python hwpdoc.py fill    양식.hwpx 값.json -o 결과.hwpx    칸만 채우기(나머지는 100% 그대로)
+  python hwpdoc.py photos  문서.hwpx 사진들_또는_폴더... [--contain] [--keep] -o 결과.hwpx
   python hwpdoc.py check   결과.hwpx                        결과 점검(파일 구조·공문 표기·개인정보)
   python hwpdoc.py text    파일.hwpx|파일.hwp                글자만 꺼내기(.hwp는 읽기만 가능)
 
@@ -2235,6 +2236,29 @@ class HeaderEditor:
             wb.set('alpha', '0')
         return self._append(nb, key)
 
+    def borderless(self):
+        """테두리·배경이 없는 투명 테두리 정의(중첩 그림 틀용)."""
+        self._load()
+        key = ('borderless',)
+        if key in self.cache:
+            return self.cache[key]
+        for b in self.by_id.values():
+            has_fill = any(local(c.tag) == 'fillBrush' for c in b)
+            if not has_fill and all((b.find(H(s + 'Border')) is not None and b.find(H(s + 'Border')).get('type') == 'NONE') for s in ('left', 'right', 'top', 'bottom')):
+                self.cache[key] = b.get('id')
+                return self.cache[key]
+        nb = copy.deepcopy(self.bfs.find(H('borderFill')))
+        for s in ('left', 'right', 'top', 'bottom'):
+            e = nb.find(H(s + 'Border'))
+            if e is None:
+                e = etree.SubElement(nb, H(s + 'Border'))
+            e.set('type', 'NONE')
+            e.set('width', '0.1 mm')
+            e.set('color', '#000000')
+        for fb in [c for c in nb if local(c.tag) == 'fillBrush']:
+            nb.remove(fb)
+        return self._append(nb, key)
+
     def dark_fill(self, bf_id):
         """칸 바탕이 어두운 색인지(흰 글자·연한 글자가 일부러 쓰인 칸)."""
         self._load()
@@ -2243,21 +2267,59 @@ class HeaderEditor:
         lum = color_lum(wb.get('faceColor')) if wb is not None else None
         return lum is not None and lum < 0.5
 
-    def ink_char(self, cid):
-        """연한 회색(안내 글자용) 글자 모양이면, 같은 모양에 글자색만 검정으로 바꾼 정의의 번호."""
+    def _load_cps(self):
         self._load()
         if not hasattr(self, 'cps'):
             self.cps = self.root.find('.//' + H('charProperties'))
             self.cp_by_id = {c.get('id'): c for c in self.cps.findall(H('charPr'))} if self.cps is not None else {}
+
+    def ink_char(self, cid, unbold_blue=False):
+        """연한 회색·파란 안내 글자 모양이면, 같은 모양에 글자색만 검정(파란 안내 굵기도 선택 해제)으로 바꾼 정의의 번호."""
+        self._load_cps()
         c = self.cp_by_id.get(cid)
-        lum = color_lum(c.get('textColor')) if c is not None else None
-        if lum is None or not 0.6 < lum < 0.97:
+        is_guide, is_blue = is_guide_color(c.get('textColor')) if c is not None else (False, False)
+        if not is_guide:
             return cid
-        key = ('ink', cid)
+        drop_bold = bool(unbold_blue and is_blue)
+        key = ('ink', cid, drop_bold)
         if key in self.cache:
             return self.cache[key]
         nc = copy.deepcopy(c)
         nc.set('textColor', '#000000')
+        if drop_bold:
+            b = nc.find(H('bold'))
+            if b is not None:
+                nc.remove(b)
+        new_id = str(max(int(i) for i in self.cp_by_id) + 1)
+        nc.set('id', new_id)
+        self.cps.append(nc)
+        self.cp_by_id[new_id] = nc
+        self.cps.set('itemCnt', str(len(self.cp_by_id)))
+        self.cache[key] = new_id
+        self.dirty = True
+        return new_id
+
+    def scale_char(self, cid, new_height, ratio=None, bold=None):
+        """글자 크기(height)·장평(ratio)·굵기(bold)를 바꾼 charPr 정의의 번호."""
+        self._load_cps()
+        c = self.cp_by_id.get(cid)
+        if c is None:
+            return cid
+        key = ('scale', cid, int(new_height), ratio, bold)
+        if key in self.cache:
+            return self.cache[key]
+        nc = copy.deepcopy(c)
+        nc.set('height', str(int(new_height)))
+        if ratio is not None:
+            rt = nc.find(H('ratio'))
+            if rt is not None:
+                for k in list(rt.attrib):
+                    rt.set(k, str(int(ratio)))
+        if bold is True and nc.find(H('bold')) is None:
+            etree.SubElement(nc, H('bold'))
+        elif bold is False:
+            for b_el in list(nc.findall(H('bold'))):
+                nc.remove(b_el)
         new_id = str(max(int(i) for i in self.cp_by_id) + 1)
         nc.set('id', new_id)
         self.cps.append(nc)
@@ -2362,6 +2424,51 @@ class HeaderEditor:
         self.cache[key] = new_id
         self.dirty = True
         return new_id
+
+    def clean_para(self, pp_id, align='CENTER', ls_pct=100, lr_margin=0):
+        """정렬·줄간격·좌우 여백을 맞춘 문단 모양(중첩 그림/표 및 셀 표용)."""
+        self._load()
+        if not hasattr(self, 'pps'):
+            self.pps = self.root.find('.//' + H('paraProperties'))
+            self.pp_by_id = {x.get('id'): x for x in self.pps.findall(H('paraPr'))} if self.pps is not None else {}
+        base = self.pp_by_id.get(pp_id)
+        if base is None:
+            base = next(iter(self.pp_by_id.values()), None)
+        if base is None:
+            return pp_id
+        bid = base.get('id')
+        key = ('clean_para', bid, align, int(ls_pct), int(lr_margin))
+        if key in self.cache:
+            return self.cache[key]
+        nb = copy.deepcopy(base)
+        hd = nb.find(H('heading'))
+        if hd is not None:
+            hd.set('type', 'NONE')
+            hd.set('idRef', '0')
+            hd.set('level', '0')
+        al = nb.find(H('align'))
+        if al is not None:
+            al.set('horizontal', align)
+        for ls in nb.iter(H('lineSpacing')):
+            ls.set('type', 'PERCENT')
+            ls.set('value', str(int(ls_pct)))
+        for mg in nb.iter(H('margin')):
+            for k, v in (('intent', 0), ('left', lr_margin), ('right', lr_margin), ('prev', 0), ('next', 0)):
+                e = mg.find(C(k))
+                if e is not None:
+                    e.set('value', str(int(v)))
+        new_id = str(max(int(i) for i in self.pp_by_id) + 1)
+        nb.set('id', new_id)
+        self.pps.append(nb)
+        self.pp_by_id[new_id] = nb
+        self.pps.set('itemCnt', str(len(self.pp_by_id)))
+        self.cache[key] = new_id
+        self.dirty = True
+        return new_id
+
+    def clean_center_para(self, pp_id):
+        """가운데 정렬 + 줄간격 100% + 앞뒤·좌우 여백 0 문단 모양(혼합 칸 중첩 그림 틀용)."""
+        return self.clean_para(pp_id, align='CENTER', ls_pct=100, lr_margin=0)
 
     def save(self):
         if self.dirty:
@@ -2565,15 +2672,29 @@ def color_lum(s):
     return 0.299 * r + 0.587 * g + 0.114 * b
 
 
-def ink_runs(paras, hed):
-    """새로 채운 글자가 양식의 연한 안내 글자 모양을 물려받았으면 검은 글자로 바꾼다. 바꾼 run 수."""
+def is_guide_color(s):
+    """양식 안내 글자 색(연한 회색 또는 파란 예시 글자 #0000FF 등)인지: (안내색여부, 파란색여부)."""
+    m = re.fullmatch(r'#([0-9A-Fa-f]{6})', s or '')
+    if not m:
+        return False, False
+    r, g, b = (int(m.group(1)[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+    lum = 0.299 * r + 0.587 * g + 0.114 * b
+    if 0.6 < lum < 0.97:
+        return True, False
+    if b >= 0.45 and (b - max(r, g)) >= 0.25 and lum < 0.95:
+        return True, True
+    return False, False
+
+
+def ink_runs(paras, hed, unbold_blue=False):
+    """새로 채운 글자가 양식의 연한·파란 안내 글자 모양을 물려받았으면 검은 글자로 바꾼다. 바꾼 run 수."""
     n = 0
     for p in paras:
         for r in para_runs(p):
             if not any(t_text(t).strip() for t in run_ts(r)):
                 continue
             cid = r.get('charPrIDRef')
-            new = hed.ink_char(cid)
+            new = hed.ink_char(cid, unbold_blue=unbold_blue)
             if new != cid:
                 r.set('charPrIDRef', new)
                 n += 1
@@ -2654,7 +2775,10 @@ def make_table_block(doc, tno, rows, ids, warns):
     while h < R0 and not clean(trs[h]):
         h += 1
     body_clean = [k for k in range(h, R0) if clean(trs[k])]
-    keep_head = (h < R0 and body_clean and n > h and all(len(rows[i]) == counts[i] for i in range(h))
+    first_row_is_photo = (any(PHOTO_RE.match(c or '') for c in rows[0])
+                          and all(PHOTO_RE.match(c or '') or not c.strip() for c in rows[0]))
+    keep_head = (not first_row_is_photo and h < R0 and body_clean and n > h
+                 and all(len(rows[i]) == counts[i] for i in range(h))
                  and all(len(r) == C0 for r in rows[h:]))
     if keep_head:
         head_rows, body_rows, C = trs[:h], rows[h:], C0
@@ -3307,7 +3431,7 @@ def _toc_key(s, strip_no=False):
     """목차 줄·제목 글자 비교용: 로마 숫자(Ⅰ→I)·빈칸·문장부호를 고르고, strip_no면 앞 번호(Ⅰ. 1. 1.1 가. 붙임)도 뗀다."""
     s = unicodedata.normalize('NFKC', s or '').strip()
     if strip_no:
-        s = re.sub(r'^(붙\s*임|[IVXLC]+(?![a-z])|\d+(?:\s*\.\s*\d+)*|[가-하](?=\s*[.)]))\s*[.)]?\s*', '', s)
+        s = re.sub(r'^(?:(?:붙\s*임|별\s*첨)(?:\s*\d+)?|[IVXLC]+(?![a-z])|\d+(?:\s*\.\s*\d+)*|[가-하](?=\s*[.)]))\s*[.)]?\s*', '', s)
     return re.sub(r'[\s.,·:：()\[\]「」『』<>〈〉《》\-–—_]', '', s)
 
 
@@ -3887,7 +4011,7 @@ def pages_tips(n, fill, target=None, label=''):
         if n == hi + 1 and fill <= 0.12:
             tips.append('어림 %s%d쪽(마지막 쪽은 몇 줄)으로 목표 %s보다 조금 깁니다. 덜 중요한 ◦·※ 줄 몇 개만 줄여 다시 build 하세요%s.'
                         % (label, n, goal, again))
-        elif n > hi or (n == hi and fill >= 0.93):
+        elif n > hi:
             tips.append('어림 %s%d쪽으로 목표 %s보다 길 수 있습니다. 덜 중요한 ◦·※ 줄과 겹치는 말을 줄이거나 표 줄을 합쳐 다시 build 하세요%s.'
                         % (label, n, goal, again))
         elif n < lo:
@@ -3903,7 +4027,7 @@ def pages_tips(n, fill, target=None, label=''):
 PLACEHOLDER_RE = re.compile(
     r'(?:헤드라인M|HY헤드라인M?|휴먼명조|휴면명조|신명조|견명조|HY중고딕|중고딕|맑은\s?고딕|함초롬(?:바탕|돋움))'
     r'\s*(?:체|폰트|글꼴)?\s*[,(]?\s*\d{1,2}(?:\.\d)?\s*(?:pt|포인트)'
-    r'|보고서\s*양식|\(\s*제\s*목\s*\)|(?:제목|내용|본문)을?\s*입력|여기에\s*(?:입력|작성)|입력하(?:세요|십시오)')
+    r'|(?<![가-힣])보고서\s*양식|\(\s*제\s*목\s*\)|(?:제목|내용|본문)을?\s*입력|여기에\s*(?:입력|작성)|입력하(?:세요|십시오)')
 
 
 def scan_personal(text):
@@ -4052,18 +4176,26 @@ def check(path, quiet=False):
 
 # ---------------------------------------------------------------- 칸 채우기(신청서·서식)
 
-def _walk_slots(root):
-    """(키, 요소, 종류, 글자) 목록. P<n>=본문 문단, T<표>.<행>.<열>=표 칸."""
+def _walk_slots(root, cont_prefix=None):
+    """(키, 요소, 종류, 글자) 목록. P<n>=본문 문단, T<표>.<행>.<열>=표 칸(또는 T<n>+<k>.<행>.<열>)."""
     out = []
     tno = [0]
+    cont_prefix = cont_prefix or {}
 
-    def walk_table(tbl):
-        tno[0] += 1
-        k = tno[0]
+    def walk_table(tbl, in_cont=False):
+        if tbl in cont_prefix:
+            pref = cont_prefix[tbl]
+            sub_cont = True
+        elif in_cont:
+            return
+        else:
+            tno[0] += 1
+            pref = 'T%d' % tno[0]
+            sub_cont = False
         for tr in tbl.findall(P('tr')):
             for tc in tr.findall(P('tc')):
                 ad = tc.find(P('cellAddr'))
-                key = 'T%d.%s.%s' % (k, ad.get('rowAddr'), ad.get('colAddr'))
+                key = '%s.%s.%s' % (pref, ad.get('rowAddr'), ad.get('colAddr'))
                 out.append((key, tc, 'cell', tc_text(tc)))
                 sub = tc.find(P('subList'))
                 if sub is not None:
@@ -4071,7 +4203,7 @@ def _walk_slots(root):
                         for r in para_runs(p):
                             for c in r:
                                 if c.tag == P('tbl'):
-                                    walk_table(c)
+                                    walk_table(c, sub_cont)
 
     for i, p in enumerate(c for c in root if c.tag == P('p')):
         txt = para_text(p)
@@ -4079,7 +4211,7 @@ def _walk_slots(root):
         for r in para_runs(p):
             for c in r:
                 if c.tag == P('tbl'):
-                    walk_table(c)
+                    walk_table(c, False)
     return out
 
 
@@ -4123,25 +4255,664 @@ def slots(path, quiet=False, limit=400):
     return out
 
 
+def _strip_trailing_guide_paras(tc, hed):
+    """첫 문단이 일반 본문이고 뒤따르는 문단이 파란·회색 양식 예시 줄이면 제거해, 채운 줄이 예시 색·굵기를 물려받지 않게 한다."""
+    sub = tc.find(P('subList'))
+    ps = _tc_paras(tc)
+    if sub is None or len(ps) < 2:
+        return
+    def _is_guide_para(p):
+        txt = para_text(p).strip()
+        if any(txt.startswith(px) for px in ('예.', '[예.', '-->', '[기본 방향', '[과정에 대한', '[결과물에 대한')):
+            return True
+        hed._load_cps()
+        has_text = False
+        for r in para_runs(p):
+            if not any(t_text(t).strip() for t in run_ts(r)):
+                continue
+            has_text = True
+            c = hed.cp_by_id.get(r.get('charPrIDRef'))
+            if c is not None and is_guide_color(c.get('textColor'))[0]:
+                return True
+        return False if has_text else False
+    if not para_text(ps[0]).strip() or _is_guide_para(ps[0]):
+        return
+    for q in ps[1:]:
+        if _is_guide_para(q) and len(_tc_paras(tc)) > 1:
+            sub.remove(q)
+
+
+def _cell_need_fill(tc, hdr):
+    """서식 칸 채우기 높이 어림: 글자 높이 + 문단 앞뒤 여백 + 칸 상하 여백 + 혼합 칸 내 [사진N] 자리."""
+    need = _cell_need(tc, hdr)
+    sub = tc.find(P('subList'))
+    ps = sub.findall(P('p')) if sub is not None else []
+    photo_cnt = 0
+    for p in ps:
+        pp = hdr.para.get(p.get('paraPrIDRef'))
+        if pp is not None:
+            m = pp.find('.//' + H('margin'))
+            if m is not None:
+                for k in ('prev', 'next'):
+                    e = m.find(C(k))
+                    try:
+                        need += max(0, int(e.get('value')))
+                    except Exception:
+                        pass
+        for r in para_runs(p):
+            for nt in r:
+                if nt.tag == P('tbl'):
+                    nt_sz = _photo_num(nt.find(P('sz')), 'height')
+                    om = nt.find(P('outMargin'))
+                    om_v = (_photo_num(om, 'top') + _photo_num(om, 'bottom')) if om is not None else 0
+                    need += max(0, nt_sz + om_v - 1000)
+        if re.fullmatch(r'\[사진\d+\]', para_text(p).strip()):
+            photo_cnt += 1
+    if photo_cnt and (len(ps) > photo_cnt):
+        need += photo_cnt * 12000
+    tbl = _ancestor(tc, 'tbl')
+    cm = tc.find(P('cellMargin')) if tc.get('hasMargin') == '1' else (tbl.find(P('inMargin')) if tbl is not None else None)
+    try:
+        tb_m = int(cm.get('top', 141)) + int(cm.get('bottom', 141))
+    except Exception:
+        tb_m = 282
+    return need + tb_m + 320
+
+
+def _grow_tbl_row(tbl, row_idx, delta):
+    """rowSpan을 포함해 row_idx 행에 걸친 모든 칸과 표 전체 높이를 delta만큼 조정한다."""
+    delta = int(math.ceil(delta))
+    if abs(delta) <= 50 or tbl is None:
+        return
+    for tr in tbl.findall(P('tr')):
+        for c in tr.findall(P('tc')):
+            ad = c.find(P('cellAddr'))
+            sz = c.find(P('cellSz'))
+            if ad is None or sz is None:
+                continue
+            r0 = int(ad.get('rowAddr', '0') or 0)
+            rs = tc_span(c)[1]
+            if r0 <= row_idx < r0 + rs:
+                sz.set('height', str(max(800, int(sz.get('height', '0')) + delta)))
+    tsz = tbl.find(P('sz'))
+    if tsz is not None:
+        tsz.set('height', str(max(1000, int(tsz.get('height', '0')) + delta)))
+    outer_p = _ancestor(tbl, 'p')
+    if outer_p is not None:
+        strip_lineseg(outer_p)
+
+
+def _fit_filled_tables(sec, touched_cells, hed):
+    """fill()로 채운 서식 표의 가로 여백 넘침·좁은 한 줄 칸 줄바꿈·행 높이 잘림·표 간 쪽 넘침을 자동 보정한다."""
+    if not touched_cells:
+        return
+    hdr_root = hed.root if hed.root is not None else hed.pkg.xml('Contents/header.xml')
+    hdr = Header(hdr_root)
+    def refresh_hdr():
+        if hed.root is not None:
+            hdr.char.update({k: hed.cp_by_id[k] for k in getattr(hed, 'cp_by_id', {}) if k not in hdr.char})
+
+    tops = [c for c in sec if c.tag == P('p')]
+    bw = body_width(tops) or 48190
+    bh = body_height(tops) or 70015
+
+    # 1) 좁은 한 줄 칸(이메일·소속 등)의 글자가 두 줄로 꺾이지 않게 글자 크기 축소
+    seen = []
+    seen_ids = set()
+    for tc in touched_cells:
+        if id(tc) not in seen_ids:
+            seen_ids.add(id(tc))
+            seen.append(tc)
+    for tc in seen:
+        txt = tc_text(tc).strip()
+        if not txt or '\n' in txt or PHOTO_RE.match(txt):
+            continue
+        w, h = tc_size(tc)
+        if w <= 12000 and h <= 3000:
+            inner = max(500, w - _cell_margin(tc))
+            ps = _tc_paras(tc)
+            if len(ps) == 1:
+                runs = [r for r in para_runs(ps[0]) if any(t_text(t).strip() for t in run_ts(r))]
+                if runs:
+                    cid = max((r.get('charPrIDRef') for r in runs), key=hdr.pt)
+                    fh = hdr.pt(cid) * 100.0
+                    c_el = hdr.char.get(cid)
+                    scale = 1.0
+                    if c_el is not None:
+                        sp, ra = c_el.find(H('spacing')), c_el.find(H('ratio'))
+                        try:
+                            scale = (1 + int(sp.get('hangul', 0)) / 100.0) * (int(ra.get('hangul', 100)) / 100.0)
+                        except Exception:
+                            pass
+                    est_w = _text_em(txt) * scale * fh
+                    if est_w > inner * 0.94:
+                        new_h = max(650, int(fh * (inner * 0.90) / est_w))
+                        for r in runs:
+                            r.set('charPrIDRef', hed.scale_char(r.get('charPrIDRef'), new_h, ratio=94))
+                        refresh_hdr()
+
+    # 2) 표별로 묶어 깊이(안쪽 중첩표 먼저) 순으로 행 높이 보정
+    by_tbl = {}
+    tbl_depth = {}
+    touched_top_tables = set()
+    for tc in seen:
+        tbl = _ancestor(tc, 'tbl')
+        if tbl is None:
+            continue
+        by_tbl.setdefault(tbl, []).append(tc)
+        if tbl not in tbl_depth:
+            d, cur = 0, _ancestor(tbl, 'tbl')
+            top = tbl
+            while cur is not None:
+                d += 1
+                top = cur
+                cur = _ancestor(cur, 'tbl')
+            tbl_depth[tbl] = d
+            touched_top_tables.add(top)
+
+    for tbl in touched_top_tables:
+        tw = _photo_num(tbl.find(P('sz')), 'width')
+        om = tbl.find(P('outMargin'))
+        if om is not None and tw <= bw:
+            ol, or_ = _photo_num(om, 'left'), _photo_num(om, 'right')
+            if tw + ol + or_ > bw:
+                om.set('left', '0')
+                om.set('right', '0')
+
+    for tbl, cells in sorted(by_tbl.items(), key=lambda kv: -tbl_depth[kv[0]]):
+        trs = tbl.findall(P('tr'))
+        rcnt = len(trs)
+        if rcnt <= 1:
+            continue
+        orig_tbl_h = _photo_num(tbl.find(P('sz')), 'height')
+        by_row = collections.defaultdict(list)
+        for tc in cells:
+            ad = tc.find(P('cellAddr'))
+            if ad is not None and tc_span(tc)[1] == 1:
+                by_row[int(ad.get('rowAddr', '0') or 0)].append(tc)
+        depth = tbl_depth[tbl]
+        if depth > 0:
+            for r_idx in sorted(by_row):
+                rcs = by_row[r_idx]
+                need = max((_cell_need_fill(c, hdr) for c in rcs), default=0)
+                cur = max((tc_size(c)[1] for c in trs[r_idx].findall(P('tc')) if tc_span(c)[1] == 1), default=0)
+                if need > cur + 50:
+                    _grow_tbl_row(tbl, r_idx, need - cur)
+            outer_tc = _ancestor(tbl, 'tc')
+            outer_tbl = _ancestor(outer_tc, 'tbl') if outer_tc is not None else None
+            if outer_tc is not None and outer_tbl is not None and tc_span(outer_tc)[1] == 1:
+                ad = outer_tc.find(P('cellAddr'))
+                outer_row = int(ad.get('rowAddr', '0') or 0) if ad is not None else -1
+                outer_need = _photo_num(tbl.find(P('sz')), 'height') + 700
+                outer_cur = tc_size(outer_tc)[1]
+                if outer_row >= 0 and outer_need > outer_cur + 50:
+                    d = int(math.ceil(outer_need - outer_cur))
+                    outer_h = _photo_num(outer_tbl.find(P('sz')), 'height')
+                    _grow_tbl_row(outer_tbl, outer_row, d)
+                    if outer_h + d > bh - 1200:
+                        otrs = outer_tbl.findall(P('tr'))
+                        for ri, otr in enumerate(otrs):
+                            if ri == outer_row:
+                                continue
+                            otcs = otr.findall(P('tc'))
+                            if all(tc_span(c)[1] == 1 for c in otcs):
+                                rh = max((tc_size(c)[1] for c in otcs), default=0)
+                                is_photo_or_empty = all(not tc_text(c).strip() or any(re.fullmatch(r'\[사진\d+\]', para_text(q).strip()) for q in _tc_paras(c)) for c in otcs)
+                                if is_photo_or_empty and rh >= 24000 + d:
+                                    _grow_tbl_row(outer_tbl, ri, -d)
+                                    break
+        elif rcnt >= 10 and orig_tbl_h >= bh * 0.72:
+            om = tbl.find(P('outMargin'))
+            om_v = (_photo_num(om, 'top') + _photo_num(om, 'bottom')) if om is not None else 0
+            headroom = max(0, bh - orig_tbl_h - om_v - 900)
+            small_rows = [r for r in sorted(by_row) if max((tc_size(c)[1] for c in trs[r].findall(P('tc')) if tc_span(c)[1] == 1), default=0) < 10000]
+            large_rows = [r for r in sorted(by_row) if r not in small_rows]
+            for r_idx in small_rows:
+                need = max((_cell_need_fill(c, hdr) for c in by_row[r_idx]), default=0)
+                cur = max((tc_size(c)[1] for c in trs[r_idx].findall(P('tc')) if tc_span(c)[1] == 1), default=0)
+                if need > cur + 50 and headroom > 50:
+                    use = min(int(math.ceil(need - cur)), headroom)
+                    _grow_tbl_row(tbl, r_idx, use)
+                    headroom -= use
+            for r_idx in large_rows:
+                for c in by_row[r_idx]:
+                    need = _cell_need_fill(c, hdr)
+                    cur = tc_size(c)[1]
+                    if need > cur + 50:
+                        use = min(int(math.ceil(need - cur)), headroom)
+                        if use > 50:
+                            _grow_tbl_row(tbl, r_idx, use)
+                            headroom -= use
+                            cur += use
+                        for target_pt in (950, 900, 850):
+                            if _cell_need_fill(c, hdr) <= cur:
+                                break
+                            changed = False
+                            for qp in _tc_paras(c):
+                                for r in para_runs(qp):
+                                    cid = r.get('charPrIDRef')
+                                    if hdr.pt(cid) * 100 > target_pt:
+                                        r.set('charPrIDRef', hed.scale_char(cid, target_pt))
+                                        changed = True
+                            if changed:
+                                refresh_hdr()
+        else:
+            max_tbl_h = bh - 1000
+            for r_idx in sorted(by_row):
+                rcs = by_row[r_idx]
+                if all(all(re.fullmatch(r'\[사진\d+\]', para_text(q).strip()) for q in _tc_paras(c) if para_text(q).strip()) and tc_text(c).strip() for c in rcs):
+                    continue
+                need = max((int(_cell_need_fill(c, hdr) * 1.08) + 1100 for c in rcs), default=0)
+                cur = max((tc_size(c)[1] for c in trs[r_idx].findall(P('tc')) if tc_span(c)[1] == 1), default=0)
+                if rcnt == 2 and depth == 0 and r_idx == 1 and len(rcs) == 1 and need > max_tbl_h + 2500 and len(_tc_paras(rcs[0])) >= 4:
+                    c = rcs[0]
+                    hdr_h = max((tc_size(hc)[1] for hc in trs[0].findall(P('tc')) if tc_span(hc)[1] == 1), default=2500)
+                    avail_body = max(12000, int((max_tbl_h - hdr_h - 1400) / 1.08))
+                    inner_w = max(1000, tc_size(c)[0] - _cell_margin(c))
+                    ps_list = _tc_paras(c)
+                    groups, gi = [], 0
+                    while gi < len(ps_list):
+                        if re.fullmatch(r'\[사진\d+\]', para_text(ps_list[gi]).strip()) and gi + 1 < len(ps_list) and any(para_text(ps_list[gi + 1]).strip().startswith(px) for px in ('<그림', '[대표 사진', '[그림', '※')):
+                            groups.append([ps_list[gi], ps_list[gi + 1]])
+                            gi += 2
+                        else:
+                            groups.append([ps_list[gi]])
+                            gi += 1
+                    def _gp_h(qp):
+                        gh = 0.0
+                        if para_text(qp).strip() or not any(nt.tag == P('tbl') for rr in para_runs(qp) for nt in rr):
+                            runs_q = [rr for rr in para_runs(qp) if any(t_text(tt).strip() for tt in run_ts(rr))] or para_runs(qp)
+                            cp_q = max((rr.get('charPrIDRef') for rr in runs_q), key=hdr.pt, default=None)
+                            pt_q = hdr.pt(cp_q) if cp_q else 10.0
+                            ls_q = 1.6
+                            pp_q = hdr.para.get(qp.get('paraPrIDRef'))
+                            els_q = pp_q.find('.//' + H('lineSpacing')) if pp_q is not None else None
+                            if els_q is not None and els_q.get('type', 'PERCENT') == 'PERCENT':
+                                try:
+                                    ls_q = int(els_q.get('value')) / 100.0
+                                except Exception:
+                                    pass
+                            if pp_q is not None:
+                                mq = pp_q.find('.//' + H('margin'))
+                                if mq is not None:
+                                    for mk in ('prev', 'next'):
+                                        try:
+                                            gh += max(0, int(mq.find(C(mk)).get('value')))
+                                        except Exception:
+                                            pass
+                            nln = max(1, math.ceil(_text_em(para_text(qp)) * pt_q * 100 / inner_w)) if para_text(qp).strip() else 1
+                            gh += nln * pt_q * 100 * ls_q
+                        for rr in para_runs(qp):
+                            for nt in rr:
+                                if nt.tag == P('tbl'):
+                                    om = nt.find(P('outMargin'))
+                                    gh += _photo_num(nt.find(P('sz')), 'height') + ((_photo_num(om, 'top') + _photo_num(om, 'bottom')) if om is not None else 0)
+                        if re.fullmatch(r'\[사진\d+\]', para_text(qp).strip()):
+                            gh += 12000
+                        return gh
+                    chunks, cur_chunk, cur_ch_h = [], [], 0.0
+                    for g in groups:
+                        gh = sum(_gp_h(x) for x in g)
+                        if cur_chunk and cur_ch_h + gh > avail_body:
+                            chunks.append(cur_chunk)
+                            cur_chunk, cur_ch_h = list(g), gh
+                        else:
+                            cur_chunk.extend(g)
+                            cur_ch_h += gh
+                    if cur_chunk:
+                        chunks.append(cur_chunk)
+                    if len(chunks) > 1:
+                        id_alloc = _next_sec_id_gen(sec)
+                        sub_c = c.find(P('subList'))
+                        for x in list(ps_list):
+                            sub_c.remove(x)
+                        for x in chunks[0]:
+                            sub_c.append(x)
+                        prev_host_p = _ancestor(tbl, 'p')
+                        prev_tbl_h = _photo_num(tbl.find(P('sz')), 'height')
+                        base_row1_h = tc_size(c)[1]
+                        c_need0 = int(_cell_need_fill(c, hdr) * 1.08) + 1100
+                        d0 = min(int(math.ceil(c_need0 - base_row1_h)), max(0, max_tbl_h - prev_tbl_h))
+                        if d0 > 50 or c_need0 < base_row1_h - 50:
+                            new_d = max(12000 - base_row1_h, min(c_need0 - base_row1_h, max_tbl_h - prev_tbl_h))
+                            if abs(new_d) > 50:
+                                _grow_tbl_row(tbl, 1, new_d)
+                        for ch in chunks[1:]:
+                            new_p, ntbl = _clone_cont_section_table(tbl, id_alloc)
+                            ntbl_r1c0 = ntbl.findall(P('tr'))[1].findall(P('tc'))[0]
+                            nsub = ntbl_r1c0.find(P('subList'))
+                            for x in list(nsub.findall(P('p'))):
+                                nsub.remove(x)
+                            for x in ch:
+                                nsub.append(x)
+                            prev_host_p.addnext(new_p)
+                            prev_host_p = new_p
+                            touched_top_tables.add(ntbl)
+                            n_need = int(_cell_need_fill(ntbl_r1c0, hdr) * 1.08) + 1100
+                            n_cur = tc_size(ntbl_r1c0)[1]
+                            nt_h = _photo_num(ntbl.find(P('sz')), 'height')
+                            nd = max(12000 - n_cur, min(n_need - n_cur, max_tbl_h - nt_h))
+                            if abs(nd) > 50:
+                                _grow_tbl_row(ntbl, 1, nd)
+                        continue
+                if need > cur + 50 and cur >= 2000:
+                    tbl_now = _photo_num(tbl.find(P('sz')), 'height')
+                    avail_grow = max(0, max_tbl_h - tbl_now)
+                    use = min(int(math.ceil(need - cur)), avail_grow)
+                    if use > 50:
+                        _grow_tbl_row(tbl, r_idx, use)
+
+    # 3) 앞 표가 늘어나 뒤따르는 서식 표가 같은 쪽에서 꼬리말 아래로 넘치면 새 쪽으로 넘긴다
+    if len(touched_top_tables) >= 2:
+        tops = [c for c in sec if c.tag == P('p')]
+        pg = PageGauge(hdr_root, [sec])
+        y = 0.0
+        for idx, p in enumerate(tops):
+            if p.get('pageBreak') == '1':
+                y = 0.0
+            h, tail, solid = pg.para(p, bw)
+            t = first_table(p)
+            if t is not None and t in touched_top_tables and p.get('pageBreak') != '1' and y > 12000 and y + h - tail > bh - 500:
+                p.set('pageBreak', '1')
+                if idx > 0 and not para_text(tops[idx - 1]).strip() and not has_inline_obj(tops[idx - 1]) and tops[idx - 1].get('pageBreak') != '1':
+                    sec.remove(tops[idx - 1])
+                y = min(h, float(bh))
+            elif y + h - tail <= bh:
+                y += h
+            elif solid:
+                y = min(h, float(bh))
+            else:
+                y += h
+                while y > bh:
+                    y -= bh
+
+
+def _next_sec_id_gen(sec):
+    """섹션 안 기존 개체 ID·zOrder와 겹치지 않는 새 번호 발급기."""
+    used = {e.get(k) for e in sec.iter() for k in ('id', 'instid') if e.get(k)}
+    mz = [0]
+    for e in sec.iter():
+        z = e.get('zOrder')
+        if z is not None:
+            try:
+                mz[0] = max(mz[0], int(z))
+            except Exception:
+                pass
+
+    def next_id():
+        while True:
+            v = str(random.randrange(100000000, 2100000000))
+            if v not in used:
+                used.add(v)
+                return v
+
+    def next_z():
+        mz[0] += 1
+        return str(mz[0])
+
+    return next_id, next_z
+
+
+def _clone_cont_section_table(base_tbl, id_alloc, append_cont=True):
+    """서식 본문 표(2행 등)를 복제해 새 쪽(pageBreak=1) 계속 표 문단과 표를 만든다."""
+    next_id, next_z = id_alloc
+    base_p = _ancestor(base_tbl, 'p')
+    new_p = copy.deepcopy(base_p)
+    new_p.set('pageBreak', '1')
+    strip_lineseg(new_p)
+    for e in new_p.iter():
+        if local(e.tag) in OBJ_LOCAL or e.tag == P('tbl'):
+            if e.get('id') is not None:
+                e.set('id', next_id())
+            if e.get('instid') is not None:
+                e.set('instid', next_id())
+            if e.get('zOrder') is not None:
+                e.set('zOrder', next_z())
+    ntbl = first_table(new_p)
+    if append_cont and ntbl is not None:
+        trs = ntbl.findall(P('tr'))
+        if trs:
+            htc = trs[0].findall(P('tc'))[0]
+            if '(계속)' not in tc_text(htc):
+                ts = [t for qp in _tc_paras(htc) for r in para_runs(qp) for t in run_ts(r) if t.text and t.text.strip()]
+                if ts:
+                    ts[-1].text = ts[-1].text.rstrip() + '(계속)'
+    return new_p, ntbl
+
+
+_PIPE_ROW_RE = re.compile(r'^\s*\|(.+)\|\s*$')
+
+
+def _render_inline_pipe_tables(tc, hed, id_alloc):
+    """칸 안에 연속으로 적힌 마크다운 표(| 열1 | 열2 |)를 HWPX 중첩 테두리 표로 바꾼다."""
+    w, _ = tc_size(tc)
+    if w < 20000:
+        return False
+    sub = tc.find(P('subList'))
+    if sub is None:
+        return False
+    ps = sub.findall(P('p'))
+    if len(ps) < 2:
+        return False
+    hdr = Header(hed.root if hed.root is not None else hed.pkg.xml('Contents/header.xml'))
+    next_id, next_z = id_alloc
+    blocks = []
+    i = 0
+    while i < len(ps):
+        if _PIPE_ROW_RE.match(para_text(ps[i]).strip()):
+            j = i
+            rows = []
+            while j < len(ps) and _PIPE_ROW_RE.match(para_text(ps[j]).strip()):
+                raw_cells = [c.strip() for c in para_text(ps[j]).strip()[1:-1].split('|')]
+                is_sep = all(re.fullmatch(r'[:\-\s]*', c) for c in raw_cells) and any('-' in c for c in raw_cells)
+                if not is_sep:
+                    rows.append(raw_cells)
+                j += 1
+            if len(rows) >= 2 and max(len(r) for r in rows) >= 2:
+                blocks.append((i, j - 1, rows))
+            i = j
+        else:
+            i += 1
+    if not blocks:
+        return False
+    inner_w = max(4000, w - _cell_margin(tc) - 240)
+    hdr_bf = hed.simple('#EEF2F7')
+    body_bf = hed.simple(None)
+    for start, end, rows in reversed(blocks):
+        cn = max(len(r) for r in rows)
+        rows = [r + [''] * (cn - len(r)) for r in rows]
+        base_p = ps[start]
+        base_run = next((r for r in para_runs(base_p) if r.get('charPrIDRef')), None)
+        base_cid = base_run.get('charPrIDRef') if base_run is not None else '0'
+        base_h = min(950, int(hdr.pt(base_cid) * 100))
+        hdr_cid = hed.scale_char(base_cid, base_h, bold=True)
+        body_cid = hed.scale_char(base_cid, base_h, bold=False)
+        pp_base = base_p.get('paraPrIDRef')
+        host_pp = hed.clean_para(pp_base, align='CENTER', ls_pct=100, lr_margin=0)
+        c_pp = hed.clean_para(pp_base, align='CENTER', ls_pct=128, lr_margin=60)
+        l_pp = hed.clean_para(pp_base, align='LEFT', ls_pct=128, lr_margin=60)
+        col_scores = [max(max(disp_len(r[c]) for r in rows), 2) + 1.5 for c in range(cn)]
+        tot_score = sum(col_scores) or cn
+        min_cw = max(1600, int(inner_w * 0.08))
+        cws = [max(min_cw, int(inner_w * sc / tot_score)) for sc in col_scores]
+        diff = inner_w - sum(cws)
+        if diff:
+            idx_max = max(range(cn), key=lambda k: cws[k])
+            cws[idx_max] = max(min_cw, cws[idx_max] + diff)
+        col_center = [max((len(r[c]) for r in rows[1:]), default=0) <= 10 for c in range(cn)]
+        row_hs = []
+        for r in rows:
+            max_ln = max(
+                max(1, math.ceil(_text_em(r[c]) * base_h / max(600, cws[c] - 280)))
+                for c in range(cn)
+            )
+            row_hs.append(max(1750, int(max_ln * base_h * 1.28 + 340)))
+        tbl_h = sum(row_hs)
+        ntbl = etree.Element(P('tbl'), attrib=dict(
+            id=next_id(), zOrder=next_z(), numberingType='TABLE',
+            textWrap='TOP_AND_BOTTOM', textFlow='BOTH_SIDES', lock='0',
+            dropcapstyle='None', pageBreak='CELL', repeatHeader='1',
+            rowCnt=str(len(rows)), colCnt=str(cn), cellSpacing='0', borderFillIDRef=body_bf, noAdjust='0'
+        ))
+        etree.SubElement(ntbl, P('sz'), dict(width=str(inner_w), widthRelTo='ABSOLUTE', height=str(tbl_h), heightRelTo='ABSOLUTE', protect='0'))
+        etree.SubElement(ntbl, P('pos'), dict(
+            treatAsChar='1', affectLSpacing='0', flowWithText='1', allowOverlap='0', holdAnchorAndSO='0',
+            vertRelTo='PARA', horzRelTo='PARA', vertAlign='TOP', horzAlign='LEFT', vertOffset='0', horzOffset='0'
+        ))
+        etree.SubElement(ntbl, P('outMargin'), dict(left='0', right='0', top='100', bottom='100'))
+        etree.SubElement(ntbl, P('inMargin'), dict(left='100', right='100', top='70', bottom='70'))
+        for r_idx, r in enumerate(rows):
+            tr = etree.SubElement(ntbl, P('tr'))
+            rh = row_hs[r_idx]
+            is_h = (r_idx == 0)
+            for c_idx, txt in enumerate(r):
+                ntc = etree.SubElement(tr, P('tc'), dict(
+                    name='', header='1' if is_h else '0', hasMargin='1', protect='0',
+                    editable='0', dirty='0', borderFillIDRef=hdr_bf if is_h else body_bf
+                ))
+                nsub = etree.SubElement(ntc, P('subList'), dict(
+                    id='', textDirection='HORIZONTAL', lineWrap='BREAK', vertAlign='CENTER',
+                    linkListIDRef='0', linkListNextIDRef='0', textWidth='0', textHeight='0', hasTextRef='0', hasNumRef='0'
+                ))
+                cpp = c_pp if (is_h or col_center[c_idx]) else l_pp
+                np_ = etree.SubElement(nsub, P('p'), dict(id='0', paraPrIDRef=cpp, styleIDRef='0', pageBreak='0', columnBreak='0', merged='0'))
+                nr = etree.SubElement(np_, P('run'), dict(charPrIDRef=hdr_cid if is_h else body_cid))
+                nt_el = etree.SubElement(nr, P('t'))
+                nt_el.text = txt
+                etree.SubElement(ntc, P('cellAddr'), dict(colAddr=str(c_idx), rowAddr=str(r_idx)))
+                etree.SubElement(ntc, P('cellSpan'), dict(colSpan='1', rowSpan='1'))
+                etree.SubElement(ntc, P('cellSz'), dict(width=str(cws[c_idx]), height=str(rh)))
+                etree.SubElement(ntc, P('cellMargin'), dict(left='100', right='100', top='70', bottom='70'))
+        for k in range(end, start, -1):
+            sub.remove(ps[k])
+        for child in list(base_p):
+            base_p.remove(child)
+        base_p.set('paraPrIDRef', host_pp)
+        hr = etree.SubElement(base_p, P('run'), dict(charPrIDRef=body_cid))
+        hr.append(ntbl)
+        etree.SubElement(hr, P('t'))
+    return True
+
+
+def _expand_continuation_tables(sec, values, id_alloc):
+    """T<n>+<k>.<r>.<c> 키나 셀 안의 [쪽나눔]에 맞춰 서식 계속 표를 복제·삽입한다."""
+    values = dict(values)
+    existing_k = collections.defaultdict(set)
+    cont_re = re.compile(r'^T(\d+)\+(\d+)\.(\d+)\.(\d+)$')
+    base_re = re.compile(r'^T(\d+)\.(\d+)\.(\d+)$')
+    for k in values:
+        m = cont_re.match(k)
+        if m:
+            existing_k[int(m.group(1))].add(int(m.group(2)))
+    split_adds = {}
+    for k, v in list(values.items()):
+        m = base_re.match(k)
+        if not m or v is None or '[쪽나눔]' not in str(v):
+            continue
+        chunks = re.split(r'\r?\n\s*\[쪽나눔\]\s*\r?\n', str(v))
+        if len(chunks) <= 1:
+            continue
+        tno, r_s, c_s = int(m.group(1)), m.group(2), m.group(3)
+        values[k] = chunks[0]
+        next_k = max(existing_k[tno], default=0) + 1
+        for ch in chunks[1:]:
+            while next_k in existing_k[tno]:
+                next_k += 1
+            existing_k[tno].add(next_k)
+            ck = 'T%d+%d.%s.%s' % (tno, next_k, r_s, c_s)
+            split_adds[ck] = ch
+            next_k += 1
+    values.update(split_adds)
+
+    needed = collections.defaultdict(set)
+    explicit_hdr = set()
+    for k in values:
+        m = cont_re.match(k)
+        if m:
+            tno, idx, r_s = int(m.group(1)), int(m.group(2)), m.group(3)
+            needed[tno].add(idx)
+            if r_s == '0':
+                explicit_hdr.add((tno, idx))
+    if not needed:
+        slots = _walk_slots(sec)
+        return [k for k, _, _, _ in slots], {k: (el, kind) for k, el, kind, _ in slots}, values
+
+    # 원본 표 번호(T1, T2...)와 해당 최상위 표 요소 매핑
+    base_tbl_by_no = {}
+    tno_c = [0]
+    for p in (c for c in sec if c.tag == P('p')):
+        for r in para_runs(p):
+            for c in r:
+                if c.tag == P('tbl'):
+                    def _reg(tb, is_top):
+                        tno_c[0] += 1
+                        if is_top:
+                            base_tbl_by_no[tno_c[0]] = tb
+                        for tr in tb.findall(P('tr')):
+                            for tc in tr.findall(P('tc')):
+                                sub = tc.find(P('subList'))
+                                if sub is not None:
+                                    for qp in sub.findall(P('p')):
+                                        for rr in para_runs(qp):
+                                            for cc in rr:
+                                                if cc.tag == P('tbl'):
+                                                    _reg(cc, False)
+                    _reg(c, True)
+
+    cont_prefix = {}
+    for tno, ks in sorted(needed.items()):
+        base_tbl = base_tbl_by_no.get(tno)
+        if base_tbl is None:
+            continue
+        prev_p = _ancestor(base_tbl, 'p')
+        if prev_p is None:
+            continue
+        for idx in sorted(ks):
+            new_p, ntbl = _clone_cont_section_table(base_tbl, id_alloc, append_cont=((tno, idx) not in explicit_hdr))
+            prev_p.addnext(new_p)
+            prev_p = new_p
+            if ntbl is not None:
+                cont_prefix[ntbl] = 'T%d+%d' % (tno, idx)
+    slots = _walk_slots(sec, cont_prefix=cont_prefix)
+    return [k for k, _, _, _ in slots], {k: (el, kind) for k, el, kind, _ in slots}, values
+
+
 def fill(path, values, out_path, quiet=False):
-    """칸 채우기. values: dict 또는 JSON 파일 경로. 키: P<n>, T<표>.<행>.<열>, 찾기:<옛 글자>"""
+    """칸 채우기. values: dict 또는 JSON 파일 경로. 키: P<n>, T<표>.<행>.<열>(계속 표는 T<표>+<k>.<행>.<열>), 찾기:<옛 글자>"""
     if isinstance(values, str):
         with open(values, encoding='utf-8-sig') as f:
             values = json.load(f)
     pkg = Package(path)
     sec_name = pkg.section_names()[0]
     sec = pkg.xml(sec_name)
-    order = [k for k, el, kind, _ in _walk_slots(sec)]
-    items = {k: (el, kind) for k, el, kind, _ in _walk_slots(sec)}
+    id_alloc = _next_sec_id_gen(sec)
+    order, items, values = _expand_continuation_tables(sec, values, id_alloc)
     hed = HeaderEditor(pkg)
     warns = []
     done = 0
-    # [사진] 값은 문서에 나오는 차례대로 [사진1], [사진2] … 번호를 붙인다
-    pk = sorted((k for k, v in values.items() if PHOTO_RE.match(str(v or '')) and k in items
-                 and items[k][1] == 'cell'), key=order.index)
+    # [사진] 줄은 문서에 나오는 차례대로 [사진1], [사진2] … 번호를 붙인다
+    photo_n = 0
+    photo_keys = set()
+    photo_only_keys = set()
     values = dict(values)
-    for n, k in enumerate(pk, 1):
-        values[k] = '[사진%d]' % n
+    for k in order:
+        if k not in values or items[k][1] != 'cell':
+            continue
+        raw = '' if values[k] is None else str(values[k])
+        lines = raw.split('\n')
+        if any(PHOTO_RE.match(ln) for ln in lines):
+            new_lines = []
+            for ln in lines:
+                if PHOTO_RE.match(ln):
+                    photo_n += 1
+                    new_lines.append('[사진%d]' % photo_n)
+                else:
+                    new_lines.append(ln)
+            values[k] = '\n'.join(new_lines)
+            photo_keys.add(k)
+            if len(new_lines) == 1 and PHOTO_RE.match(raw):
+                photo_only_keys.add(k)
+    touched_cells = []
     for key, val in values.items():
         val = '' if val is None else str(val)
         if key.startswith(('찾기:', 'find:')):
@@ -4156,14 +4927,22 @@ def fill(path, values, out_path, quiet=False):
             continue
         el, kind = items[key]
         if kind == 'cell':
+            _strip_trailing_guide_paras(el, hed)
             set_cell_text(el, val)
-            if key in pk:
+            if key in photo_only_keys:
                 tr = el.getparent()
                 if tr is not None and tr.getparent() is not None:
                     photo_frames(tr.getparent(), hed)
-            # 빈칸에 남아 있던 연한 회색 안내 글자 모양을 물려받으면 채운 글이 흐리게 나온다
+            elif key in photo_keys:
+                for qp in _tc_paras(el):
+                    if re.fullmatch(r'\[사진\d+\]', para_text(qp).strip()):
+                        qp.set('paraPrIDRef', hed.photo_para(qp.get('paraPrIDRef')))
+            # 빈칸에 남아 있던 연한 회색·파란 안내 글자 모양을 물려받으면 채운 글이 흐리거나 파랗게 나온다
             if not hed.dark_fill(el.get('borderFillIDRef')):
-                ink_runs(_tc_paras(el), hed)
+                ink_runs(_tc_paras(el), hed, unbold_blue=True)
+            if key not in photo_only_keys:
+                _render_inline_pipe_tables(el, hed, id_alloc)
+            touched_cells.append(el)
             w, h = tc_size(el)
             if w and disp_len(val) > max(4, w / 1100.0) * 3:
                 warns.append('%s: 칸에 비해 글이 길어 칸이 늘어날 수 있습니다.' % key)
@@ -4176,15 +4955,16 @@ def fill(path, values, out_path, quiet=False):
                 fill_para(el, a, a, lead + g + trail, '', val.strip())
             else:
                 fill_para(el, len(lead), len(lead), lead, '', val.strip())
-            ink_runs([el], hed)
+            ink_runs([el], hed, unbold_blue=True)
         done += 1
+    _fit_filled_tables(sec, touched_cells, hed)
     hed.save()
     finish_package(pkg, sec_name, sec, None)
     pkg.save(out_path)
     rep = check(out_path, quiet=True)
-    if pk:
-        warns.append('사진 자리 %d개([사진1]~[사진%d])를 만들었습니다. 사용자에게 "개인정보 가리개의 [사진 넣기]에 이 파일과 사진을 '
-                     '함께 끌어다 놓으면 차례로 들어갑니다"라고 알리세요.' % (len(pk), len(pk)))
+    if photo_n:
+        warns.append('사진 자리 %d개([사진1]~[사진%d])를 만들었습니다. `photos` 명령으로 사진 파일을 바로 넣거나 가리개 [사진 넣기]를 쓰세요.'
+                     % (photo_n, photo_n))
     msg = ['[채우기 완료] %s — %d칸 채움' % (out_path, done)] + ['- 참고: ' + w for w in warns] + [rep]
     out = '\n'.join(msg)
     if not quiet:
@@ -4406,6 +5186,731 @@ def analyze(path, outline_path=None, quiet=False, max_lines=400):
     return out
 
 
+# ---------------------------------------------------------------- 사진 넣기 (masker/core.js의 사진 배치 규칙)
+
+_PHOTO_MARK = re.compile(r'^\s*[\[［【]\s*사진\s*\d{0,3}\s*[\]］】]\s*$')
+_PHOTO_EXT = ('.jpg', '.jpeg', '.png', '.heic', '.heif', '.webp', '.gif', '.bmp', '.tif', '.tiff')
+
+
+def _photo_round(v):
+    """배치 치수는 JS Math.round와 같은 반올림. 이미지 전처리는 photos.sh의 round 사용."""
+    return math.floor(v + 0.5)
+
+
+def _photo_num(e, key, default=0):
+    return int(e.get(key, default) or default) if e is not None else default
+
+
+def _photo_text(p):
+    return ''.join(''.join(t.itertext()) for r in p.findall(P('run')) for t in r.findall(P('t')))
+
+
+def _photo_paras(tc):
+    return tc.findall(P('subList') + '/' + P('p'))
+
+
+def _photo_cell_text(tc):
+    return re.sub(r'\s+', ' ', ' '.join(_photo_text(p) for p in _photo_paras(tc))).strip()
+
+
+def _photo_blank(p):
+    for r in p.findall(P('run')):
+        for t in r.findall(P('t')):
+            t.text = None
+            for child in list(t):
+                t.remove(child)
+    ls = p.find(P('linesegarray'))
+    if ls is not None:
+        p.remove(ls)
+
+
+def _photo_only(p, skip):
+    """지정 개체 밖에 빈 글자·run·줄 정보만 있으면 문단째 지워도 된다."""
+    def empty(e):
+        if e in skip:
+            return True
+        if local(e.tag) not in {'run', 't', 'linesegarray', 'lineseg'} or (e.text or '').strip():
+            return False
+        return all(empty(c) and not (c.tail or '').strip() for c in e)
+    return not (p.text or '').strip() and all(empty(e) and not (e.tail or '').strip() for e in p)
+
+
+def _photo_same_row(a, b):
+    def shape(tr):
+        return [(_photo_num(c.find(P('cellAddr')), 'colAddr'), tc_span(c)) for c in tr.findall(P('tc'))]
+    return shape(a) == shape(b)
+
+
+def _photo_border(dst, src):
+    if _photo_same_row(dst, src):
+        for a, b in zip(dst.findall(P('tc')), src.findall(P('tc'))):
+            if b.get('borderFillIDRef'):
+                a.set('borderFillIDRef', b.get('borderFillIDRef'))
+
+
+class _PhotoDoc:
+    """이 명령만 쓰는 사진 자리 문맥. 기존 build/fill의 서식 보정은 호출하지 않는다."""
+
+    def __init__(self, pkg, roots=None):
+        self.pkg = pkg
+        self.roots = roots if roots is not None else {n: pkg.xml(n) for n in pkg.section_names()}
+        self.header = pkg.xml('Contents/header.xml')
+        self.hdr_obj = Header(self.header)
+        self.pp = {p.get('id'): p for p in self.header.iter(H('paraPr'))}
+        self.cp = {c.get('id'): _photo_num(c, 'height', 1000) for c in self.header.iter(H('charPr'))}
+        self.slots = []
+        self.ids, self.z = set(), 0
+        shapes = {'tbl', 'pic', 'rect', 'ellipse', 'arc', 'polygon', 'curve', 'line', 'connectLine',
+                  'container', 'ole', 'equation', 'textart', 'video', 'chart'}
+        for name, root in self.roots.items():
+            for e in root.iter():
+                if local(e.tag) in shapes:
+                    self.ids.update(e.get(k) for k in ('id', 'instid') if e.get(k))
+                    self.z = max(self.z, _photo_num(e, 'zOrder'))
+            for p in root.iter(P('p')):
+                parent = p.getparent()
+                tc = parent.getparent() if parent.tag == P('subList') and parent.getparent().tag == P('tc') else None
+                if tc is None and parent is not root:
+                    continue
+                if not _PHOTO_MARK.fullmatch(_photo_text(p)) or not any(r.findall(P('t')) for r in p.findall(P('run'))):
+                    continue
+                s = self.frame(p, tc, root)
+                if s['w'] >= 1500 and s['h'] >= 1000:
+                    s.update(p=p, tc=tc, root=root, name=name, label=_photo_text(p).strip())
+                    self.slots.append(s)
+
+    def newid(self):
+        while True:
+            v = str(random.randrange(100000000, 2100000000))
+            if v not in self.ids:
+                self.ids.add(v)
+                return v
+
+    def style(self, p):
+        pp = self.pp.get(p.get('paraPrIDRef'))
+        run = next((r for r in p.findall(P('run')) if r.findall(P('t'))), None)
+        fh = self.cp.get(run.get('charPrIDRef') if run is not None else None, 1000)
+        def first(tag):
+            return next(pp.iter(H(tag)), None) if pp is not None else None
+        ls = first('lineSpacing')
+        typ = ls.get('type', 'PERCENT') if ls is not None else 'PERCENT'
+        val = _photo_num(ls, 'value', 160)
+        extra = max(0, _photo_round(fh * (val - 100) / 100)) if typ == 'PERCENT' else max(0, val) if typ == 'BETWEEN_LINES' else 0
+        height = max(val, fh) if typ in ('FIXED', 'AT_LEAST') else fh + extra
+        side = sum(_photo_num(first(k), 'value') for k in ('left', 'right')) + max(0, _photo_num(first('intent'), 'value')) + 60
+        return side, extra, height
+
+    def frame(self, p, tc, root):
+        side, extra, _ = self.style(p)
+        if tc is None:
+            pg = next(root.iter(P('pagePr')), None)
+            mg = pg.find(P('margin')) if pg is not None else None
+            w = _photo_num(pg, 'width') - sum(_photo_num(mg, k) for k in ('left', 'right', 'gutter')) if pg is not None else 42520
+            w = _photo_round(w * 0.6)
+            ps = list(root.iter(P('p')))
+            hint = next((_photo_text(q).strip() for q in ps[ps.index(p) + 1:] if q.getparent() is root and _photo_text(q).strip() and not _PHOTO_MARK.fullmatch(_photo_text(q))), '')
+            return dict(w=w, h=_photo_round(w * 0.75), grow=0, hint=hint)
+        tb = tc.getparent().getparent()
+        cm = tc.find(P('cellMargin'))
+        tm = tb.find(P('inMargin'))
+        mg = cm if tc.get('hasMargin') == '1' and cm is not None else tm if tm is not None else cm
+        margins = {k: _photo_num(mg, k) if mg is not None else v for k, v in dict(left=510, right=510, top=141, bottom=141).items()}
+        w, h = tc_size(tc)
+        ps = _photo_paras(tc)
+        photo_ps = [q for q in ps if _PHOTO_MARK.fullmatch(_photo_text(q))]
+        other_ps = [q for q in ps if q is not p and not _PHOTO_MARK.fullmatch(_photo_text(q)) and _photo_text(q).strip()]
+        w -= margins['left'] + margins['right'] + side
+        if len(photo_ps) == 1 and not other_ps:
+            h -= margins['top'] + margins['bottom'] + sum(self.style(q)[2] for q in ps if q is not p) + (0 if ps[-1] is p else extra) + 60
+            grow = _photo_round(w * 0.75) - h if h < w * 0.45 else 0
+            hint = ' '.join(_photo_text(q).strip() for q in ps if q is not p and _photo_text(q).strip())
+            multi_para = False
+        else:
+            inner_w = max(1000, w)
+            text_h = 250.0
+            for q in [qq for qq in ps if qq is not p and not _PHOTO_MARK.fullmatch(_photo_text(qq))]:
+                ntbls = [c for r in para_runs(q) for c in r if c.tag == P('tbl')]
+                if ntbls:
+                    for nt in ntbls:
+                        om = nt.find(P('outMargin'))
+                        om_v = (_photo_num(om, 'top') + _photo_num(om, 'bottom')) if om is not None else 0
+                        text_h += _photo_num(nt.find(P('sz')), 'height') + om_v + 120
+                if not _photo_text(q).strip():
+                    continue
+                runs = [r for r in para_runs(q) if any(t_text(t).strip() for t in run_ts(r))] or para_runs(q)
+                cp_id = max((r.get('charPrIDRef') for r in runs), key=self.hdr_obj.pt, default=None)
+                pt = self.hdr_obj.pt(cp_id) if cp_id else 10.0
+                scale = 1.0
+                c_el = self.hdr_obj.char.get(cp_id)
+                if c_el is not None:
+                    sp_el, ra_el = c_el.find(H('spacing')), c_el.find(H('ratio'))
+                    try:
+                        scale = (1 + int(sp_el.get('hangul', 0)) / 100.0) * (int(ra_el.get('hangul', 100)) / 100.0)
+                    except Exception:
+                        pass
+                ls_val = 1.6
+                pp_el = self.hdr_obj.para.get(q.get('paraPrIDRef'))
+                e_ls = pp_el.find('.//' + H('lineSpacing')) if pp_el is not None else None
+                if e_ls is not None and e_ls.get('type', 'PERCENT') == 'PERCENT':
+                    try:
+                        ls_val = int(e_ls.get('value')) / 100.0
+                    except Exception:
+                        pass
+                if pp_el is not None:
+                    m_el = pp_el.find('.//' + H('margin'))
+                    if m_el is not None:
+                        for mk in ('prev', 'next'):
+                            me = m_el.find(C(mk))
+                            try:
+                                text_h += max(0, int(me.get('value')))
+                            except Exception:
+                                pass
+                n_ln = sum(max(1, math.ceil(_text_em(seg) * scale * pt * 100 / inner_w)) for seg in para_text(q).split('\n'))
+                text_h += n_ln * pt * 100 * ls_val
+            text_h = text_h * 1.06 + 300
+            k_slots = max(1, len(photo_ps))
+            tb_h = _photo_num(tb.find(P('sz')), 'height')
+            avail_h = int(h - margins['top'] - margins['bottom'] - text_h - k_slots * 480 - 250)
+            target_h = min(16500, _photo_round(w * 0.56))
+            if avail_h >= k_slots * target_h:
+                slot_h, grow = target_h, 0
+            elif avail_h >= k_slots * 10500:
+                slot_h, grow = avail_h // k_slots, 0
+            else:
+                max_grow = max(0, (self.limit(root) + 9000) - tb_h)
+                need_slot = min(13500, max(9000, avail_h // k_slots))
+                need_grow = max(0, k_slots * need_slot - avail_h)
+                if need_grow <= max_grow:
+                    slot_h, grow = need_slot, need_grow
+                else:
+                    grow = max_grow
+                    slot_h = max(4500, (avail_h + grow) // k_slots)
+            h, grow = slot_h, grow
+            idx_p = ps.index(p) if p in ps else -1
+            hint = ''
+            if 0 <= idx_p + 1 < len(ps) and not _PHOTO_MARK.fullmatch(_photo_text(ps[idx_p + 1])):
+                hint = _photo_text(ps[idx_p + 1]).strip()[:40]
+            multi_para = True
+        ad = tc.find(P('cellAddr'))
+        row, col = _photo_num(ad, 'rowAddr'), _photo_num(ad, 'colAddr')
+        cells = tb.findall(P('tr') + '/' + P('tc'))
+        def usable(c):
+            t = _photo_cell_text(c)
+            return t if not _PHOTO_MARK.fullmatch(t) else ''
+        if not hint:
+            below = next((c for c in cells if _photo_num(c.find(P('cellAddr')), 'colAddr') == col and _photo_num(c.find(P('cellAddr')), 'rowAddr') == row + tc_span(tc)[1]), None)
+            if below is not None and len(usable(below)) <= 40:
+                hint = usable(below)
+        if not hint:
+            left = [c for c in cells if _photo_num(c.find(P('cellAddr')), 'rowAddr') <= row < _photo_num(c.find(P('cellAddr')), 'rowAddr') + tc_span(c)[1] and _photo_num(c.find(P('cellAddr')), 'colAddr') < col and usable(c)]
+            if left:
+                hint = usable(max(left, key=lambda c: _photo_num(c.find(P('cellAddr')), 'colAddr')))
+        return dict(w=max(0, w), h=max(0, h + grow) if not multi_para else max(1000, h), grow=grow, hint=hint, multi_para=multi_para)
+
+    def limit(self, root):
+        pg = next(root.iter(P('pagePr')), None)
+        mg = pg.find(P('margin')) if pg is not None else None
+        h = _photo_num(pg, 'width' if pg is not None and pg.get('landscape') == 'NARROWLY' else 'height') - sum(_photo_num(mg, k) for k in ('top', 'bottom', 'header', 'footer'))
+        return (h if h > 20000 else 70018) - 10000
+
+    def rows(self, tb):
+        bycell = collections.defaultdict(list)
+        for s in self.slots:
+            if s['tc'] is not None and s['tc'].getparent().getparent() is tb:
+                bycell[s['tc']].append(s)
+        rows, units = [], []
+        for tr in tb.findall(P('tr')):
+            cells = tr.findall(P('tc'))
+            ph = [c for c in cells if c in bycell]
+            rows.append(dict(tr=tr, h=max([tc_size(c)[1] for c in cells if tc_span(c)[1] == 1] + [0]),
+                             grow=max([s['grow'] for c in ph for s in bycell[c]] + [0]), ph=ph))
+        first = next((i for i, r in enumerate(rows) if r['ph']), -1)
+        if first >= 0:
+            for i in range(first, len(rows)):
+                if rows[i]['ph'] or not units:
+                    units.append([i])
+                else:
+                    units[-1].append(i)
+            units[0] = list(range(first)) + units[0]
+        owner = {i: k for k, u in enumerate(units) for i in u}
+        crosses = any(i + tc_span(c)[1] > len(rows) or owner.get(i) != owner.get(min(len(rows) - 1, i + tc_span(c)[1] - 1)) for i, r in enumerate(rows) for c in r['tr'].findall(P('tc')))
+        return rows, units, bycell, crosses
+
+    def grow(self, n):
+        last = self.slots[-1]
+        tc, root = last['tc'], last['root']
+        if tc is None:
+            return '사진 자리가 표 안에 있지 않아'
+        tb = tc.getparent().getparent()
+        run = tb.getparent()
+        p = run.getparent()
+        if run.tag != P('run') or p.tag != P('p'):
+            return '사진 표 모양을 알아보지 못해'
+        rows, units, bycell, crosses = self.rows(tb)
+        def grow_in_cell():
+            sub = tc.find(P('subList'))
+            if sub is None or _photo_num(tc.find(P('cellSz')), 'height') < 10000:
+                return None
+            extra = n - len(self.slots)
+            num = len(self.slots)
+            anchor_p = last['p']
+            for _ in range(extra):
+                num += 1
+                np_ = copy.deepcopy(anchor_p)
+                for t in np_.iter(P('t')):
+                    t.text = '[사진%d]' % num
+                    break
+                anchor_p.addnext(np_)
+                anchor_p = np_
+            ls = p.find(P('linesegarray'))
+            if ls is not None:
+                p.remove(ls)
+            return ''
+        if not units or crosses:
+            res = grow_in_cell()
+            return res if res is not None else '사진 표에 여러 줄을 합친 칸이 있어'
+        u = units[-1]
+        allowed = {'tr', 'tc', 'subList', 'p', 'run', 't', 'cellAddr', 'cellSpan', 'cellSz', 'cellMargin', 'linesegarray', 'lineseg'}
+        for i in u:
+            for e in rows[i]['tr'].iter():
+                if any(a.tag == P('t') for a in e.iterancestors()):
+                    continue
+                if local(e.tag) not in allowed:
+                    res = grow_in_cell()
+                    return res if res is not None else '사진 표 마지막 줄에 그림·표 같은 개체가 있어'
+        if len(units) == 1 and len(u) > 1 and any(not rows[i]['ph'] and any(tc_span(c)[0] != tc_span(tc)[0] for c in rows[i]['tr'].findall(P('tc'))) for i in u):
+            res = grow_in_cell()
+            if res is not None:
+                return res
+        unit_slots = [s for s in self.slots if s['tc'] is not None and any(s['tc'].getparent() is rows[i]['tr'] for i in u)]
+        if not unit_slots:
+            return '사진 표 모양을 알아보지 못해'
+        copies = math.ceil((n - len(self.slots)) / len(unit_slots))
+        uh = sum(rows[i]['h'] + rows[i]['grow'] for i in u)
+        raw = sum(rows[i]['h'] for i in u)
+        if uh > self.limit(root):
+            res = grow_in_cell()
+            if res is not None:
+                return res
+            raise HwpError('복제할 사진 줄 묶음 높이 %d가 쪽 안 허용 높이 %d보다 큽니다.' % (uh, self.limit(root)))
+        slot_paras = {s['p'] for s in unit_slots}
+        slot_coords = {(j, ci, pi) for j, i in enumerate(u) for ci, c in enumerate(rows[i]['tr'].findall(P('tc')))
+                       for pi, q in enumerate(_photo_paras(c)) if q in slot_paras}
+        # 원본 끝 테두리를 보관한 뒤 가운데 선으로 바꾼다.
+        template = [copy.deepcopy(rows[i]['tr']) for i in u]
+        lastrow = rows[u[-1]]['tr']
+        mid = rows[units[-2][-1]]['tr'] if len(units) > 1 and units[-2][-1] > 0 else None
+        if mid is None and len(units) == 1:
+            k = self.slots.index(unit_slots[0])
+            prev = self.slots[k - 1] if k else None
+            if prev is not None and prev['root'] is root and prev['tc'] is not None:
+                pt = prev['tc'].getparent().getparent()
+                if pt is not tb:
+                    mid = pt.findall(P('tr'))[-1]
+        if mid is not None:
+            _photo_border(lastrow, mid)
+        num, made = len(self.slots), 0
+        def clone(base):
+            nonlocal num, made
+            made += 1
+            trs = copy.deepcopy(template)
+            # 문단 차례대로 번호를 붙이되 늘린 칸의 설명은 모두 비운다.
+            for j, tr in enumerate(trs):
+                for ci, c in enumerate(tr.findall(P('tc'))):
+                    ad = c.find(P('cellAddr'))
+                    if ad is not None:
+                        ad.set('rowAddr', str(base + j))
+                    for pi, q in enumerate(_photo_paras(c)):
+                        marker = (j, ci, pi) in slot_coords
+                        _photo_blank(q)
+                        if marker:
+                            num += 1
+                            if num <= n:
+                                t = next(q.iter(P('t')), None)
+                                if t is not None:
+                                    t.text = '[사진%d]' % num
+            if mid is not None and made < copies:
+                _photo_border(trs[-1], mid)
+            return trs
+        single = len(units) == 1
+        height = sum(r['h'] + r['grow'] for r in rows)
+        inside = 0
+        while not single and inside < copies and height + uh <= self.limit(root):
+            height += uh
+            inside += 1
+        if inside:
+            base = len(rows)
+            for _ in range(inside):
+                tb.extend(clone(base))
+                base += len(u)
+            tb.set('rowCnt', str(base))
+            sz = tb.find(P('sz'))
+            if sz is not None:
+                sz.set('height', str(_photo_num(sz, 'height') + inside * raw))
+        left = copies - inside
+        anchor = p
+        per = 1 if single else max(1, self.limit(root) // max(1, uh))
+        om = tb.find(P('outMargin'))
+        orig_om = copy.deepcopy(om)
+        if single and left and om is not None:
+            om.set('bottom', '0')
+        while left:
+            m = min(per, left)
+            q = etree.Element(p.tag, dict(p.attrib), nsmap=p.nsmap)
+            q.set('pageBreak', '0')
+            q.set('columnBreak', '0')
+            r = etree.SubElement(q, run.tag, dict(run.attrib))
+            t = copy.deepcopy(tb)
+            for child in list(t):
+                if child.tag in (P('tr'), P('caption'), P('cellzoneList')):
+                    t.remove(child)
+            t.set('id', self.newid())
+            if t.get('zOrder') is not None:
+                self.z += 1
+                t.set('zOrder', str(self.z))
+            t.set('rowCnt', str(m * len(u)))
+            sz = t.find(P('sz'))
+            if sz is not None:
+                sz.set('height', str(m * raw))
+            margin = t.find(P('outMargin'))
+            if single and margin is not None:
+                margin.set('top', '0')
+                margin.set('bottom', orig_om.get('bottom', '0') if m == left else '0')
+            for j in range(m):
+                t.extend(clone(j * len(u)))
+            r.append(t)
+            etree.SubElement(r, P('t'))
+            anchor.addnext(q)
+            anchor = q
+            left -= m
+        ls = p.find(P('linesegarray'))
+        if ls is not None:
+            p.remove(ls)
+        return ''
+
+    def shrink(self, n):
+        idx = {s['p']: i for i, s in enumerate(self.slots)}
+        original_end = self.slots[-1]['tc']
+        original_row = copy.deepcopy(original_end.getparent().getparent().findall(P('tr'))[-1]) if original_end is not None else None
+        seen = set()
+        for s in self.slots[n:]:
+            c, p = s['tc'], s['p']
+            if c is None:
+                if _photo_only(p, set(p.iter(P('t')))):
+                    p.getparent().remove(p)
+                else:
+                    _photo_blank(p)
+                continue
+            tb = c.getparent().getparent()
+            if tb in seen:
+                continue
+            seen.add(tb)
+            rows, units, bycell, crosses = self.rows(tb)
+            gone = [not crosses and all(all(idx[x['p']] >= n for x in bycell[cc]) for i in u for cc in rows[i]['ph']) for u in units]
+            if units and all(gone):
+                p = tb.getparent().getparent()
+                if _photo_only(p, {tb}):
+                    p.getparent().remove(p)
+                else:
+                    tb.getparent().remove(tb)
+                continue
+            remove = {i for u, g in zip(units, gone) if g for i in u}
+            if remove:
+                keep = [i for i in range(len(rows)) if i not in remove]
+                nr = {i: j for j, i in enumerate(keep)}
+                for i in remove:
+                    tb.remove(rows[i]['tr'])
+                for i in keep:
+                    for cc in rows[i]['tr'].findall(P('tc')):
+                        ad = cc.find(P('cellAddr'))
+                        if ad is not None:
+                            ad.set('rowAddr', str(nr[i]))
+                tb.set('rowCnt', str(len(keep)))
+                sz = tb.find(P('sz'))
+                if sz is not None:
+                    sz.set('height', str(max(1, _photo_num(sz, 'height') - sum(rows[i]['h'] for i in remove))))
+                zl = tb.find(P('cellzoneList'))
+                if zl is not None:
+                    for zn in list(zl):
+                        kept = [i for i in keep if _photo_num(zn, 'startRowAddr') <= i <= _photo_num(zn, 'endRowAddr')]
+                        if not kept:
+                            zl.remove(zn)
+                        else:
+                            zn.set('startRowAddr', str(nr[kept[0]]))
+                            zn.set('endRowAddr', str(nr[kept[-1]]))
+                    if not len(zl):
+                        tb.remove(zl)
+                ls = tb.getparent().getparent().find(P('linesegarray'))
+                if ls is not None:
+                    ls.getparent().remove(ls)
+            for u, g in zip(units, gone):
+                if g:
+                    continue
+                for i in u:
+                    for cc in rows[i]['ph']:
+                        if not all(idx[x['p']] >= n for x in bycell[cc]):
+                            continue
+                        for q in _photo_paras(cc):
+                            _photo_blank(q)
+                        col = _photo_num(cc.find(P('cellAddr')), 'colAddr')
+                        for i2 in u:
+                            if rows[i2]['ph']:
+                                continue
+                            for d in rows[i2]['tr'].findall(P('tc')):
+                                dc = _photo_num(d.find(P('cellAddr')), 'colAddr')
+                                if col <= dc and dc + tc_span(d)[0] <= col + tc_span(cc)[0]:
+                                    for q in _photo_paras(d):
+                                        _photo_blank(q)
+        kt = self.slots[n - 1]['tc']
+        if kt is not None and original_row is not None:
+            kept = kt.getparent().getparent().findall(P('tr'))
+            if len(kept) > 1:
+                _photo_border(kept[-1], original_row)
+
+
+def _photo_pic(ctx, s, binid, pxw, pxh, contain):
+    w, h = s['w'], s['h']
+    multi = bool(s.get('multi_para'))
+    if multi:
+        mw, mh = max(800, w - 120), max(800, h - 160)
+        k = min(mw / pxw, mh / pxh)
+        w, h = max(1, _photo_round(pxw * k)), max(1, _photo_round(pxh * k))
+    elif contain:
+        k = min(w / pxw, h / pxh)
+        w, h = max(1, _photo_round(pxw * k)), max(1, _photo_round(pxh * k))
+    ow, oh = pxw * 75, pxh * 75
+    ctx.z += 1
+    pic = etree.Element(P('pic'), nsmap={'hp': NS_HP, 'hc': NS_HC}, attrib=dict(
+        id=ctx.newid(), zOrder=str(ctx.z), numberingType='PICTURE', textWrap='TOP_AND_BOTTOM',
+        textFlow='BOTH_SIDES', lock='0', dropcapstyle='None', href='', groupLevel='0', instid=ctx.newid(), reverse='0'))
+    def add(tag, **attrs):
+        return etree.SubElement(pic, P(tag), {k: str(v) for k, v in attrs.items()})
+    add('offset', x=0, y=0)
+    add('orgSz', width=ow, height=oh)
+    add('curSz', width=w, height=h)
+    add('flip', horizontal=0, vertical=0)
+    add('rotationInfo', angle=0, centerX=w // 2, centerY=h // 2, rotateimage=1)
+    ri = add('renderingInfo')
+    for tag, sx, sy in [('transMatrix', '1', '1'), ('scaMatrix', '%.6f' % (w / ow), '%.6f' % (h / oh)), ('rotMatrix', '1', '1')]:
+        etree.SubElement(ri, C(tag), dict(e1=sx, e2='0', e3='0', e4='0', e5=sy, e6='0'))
+    etree.SubElement(pic, C('img'), dict(binaryItemIDRef=binid, bright='0', contrast='0', effect='REAL_PIC', alpha='0'))
+    rect = add('imgRect')
+    for i, (x, y) in enumerate([(0, 0), (ow, 0), (ow, oh), (0, oh)]):
+        etree.SubElement(rect, C('pt%d' % i), dict(x=str(x), y=str(y)))
+    add('imgClip', left=0, right=ow, top=0, bottom=oh)
+    add('inMargin', left=0, right=0, top=0, bottom=0)
+    add('imgDim', dimwidth=ow, dimheight=oh)
+    add('effects')
+    add('sz', width=w, widthRelTo='ABSOLUTE', height=h, heightRelTo='ABSOLUTE', protect=0)
+    add('pos', treatAsChar=1, affectLSpacing=1 if multi else 0, flowWithText=1, allowOverlap=0, holdAnchorAndSO=0,
+        vertRelTo='PARA', horzRelTo='COLUMN', vertAlign='TOP', horzAlign='LEFT', vertOffset=0, horzOffset=0)
+    add('outMargin', left=0, right=0, top=0, bottom=0)
+    add('shapeComment').text = '그림입니다.'
+    return pic, w, h
+
+
+def photos(path, sources, out, contain=False, keep=False):
+    """사진을 JPG로 정리해 [사진N] 자리에 넣는다. Pillow는 이 명령에서만 필요하다."""
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        raise HwpError('사진 넣기에는 Pillow 패키지가 필요합니다 (pip install Pillow).')
+    if os.path.realpath(path) == os.path.realpath(out):
+        raise HwpError('원본을 보존하려면 결과 파일 이름을 다르게 지정해 주세요.')
+    files = []
+    for a in sources:
+        if os.path.isdir(a):
+            natural = lambda p: [int(x) if x.isdigit() else x for x in re.split(r'(\d+)', os.path.basename(p).lower())]
+            files.extend(sorted((os.path.join(a, n) for n in os.listdir(a) if not n.startswith('.') and n.lower().endswith(_PHOTO_EXT) and os.path.isfile(os.path.join(a, n))), key=natural))
+        else:
+            files.append(a)
+    if not files:
+        raise HwpError('넣을 사진을 찾지 못했습니다.')
+    pkg = Package(path)
+    ctx = _PhotoDoc(pkg)
+    orig_tbl_h = {s['tc'].getparent().getparent(): _photo_num(s['tc'].getparent().getparent().find(P('sz')), 'height')
+                  for s in ctx.slots if s['tc'] is not None}
+    before = len(ctx.slots)
+    if not before:
+        raise HwpError('이 문서에는 [사진1] 같은 사진 자리가 없습니다.')
+    messages = []
+    if not keep and len(files) != before:
+        if len(files) > before:
+            why = ctx.grow(len(files))
+            if why:
+                messages.append('사진 자리를 늘릴 수 없습니다(%s). 앞 %d장까지 넣습니다.' % (why, before))
+        else:
+            ctx.shrink(len(files))
+        ctx = _PhotoDoc(pkg, ctx.roots)
+    after = len(ctx.slots)
+    hpf = pkg.xml('Contents/content.hpf')
+    manifest = next((e for e in hpf.iter() if local(e.tag) == 'manifest'), None)
+    if manifest is None:
+        raise HwpError('문서의 그림 파일 목록(manifest)을 찾지 못했습니다.')
+    nums = [int(m.group(1)) for n in pkg.names for m in [re.match(r'BinData/[A-Za-z]*(\d+)\.', n)] if m]
+    nums += [int(m.group(1)) for e in hpf.iter() for m in [re.fullmatch(r'[A-Za-z]*(\d+)', e.get('id', ''))] if m]
+    nextbin = max(nums + [0]) + 1
+    hed = HeaderEditor(pkg)
+    count, grows = 0, collections.defaultdict(dict)
+    for src in files:
+        name = os.path.basename(src)
+        if count >= after:
+            messages.append('넣지 못한 사진: %s (자리가 모자람)' % name)
+            continue
+        s = ctx.slots[count]
+        multi = bool(s.get('multi_para'))
+        use_contain = contain or multi
+        try:
+            if src.lower().endswith(('.heic', '.heif')):
+                try:
+                    import pillow_heif
+                except ImportError:
+                    messages.append('넣지 못한 사진: %s (HEIC 사진은 JPG로 바꿔서 올려 주세요)' % name)
+                    continue
+                pillow_heif.register_heif_opener()
+            with Image.open(src) as image:
+                im = ImageOps.exif_transpose(image)
+                if im.mode in ('RGBA', 'LA', 'P'):
+                    im = im.convert('RGBA')
+                    bg = Image.new('RGB', im.size, 'white')
+                    bg.paste(im, mask=im.getchannel('A'))
+                    im = bg
+                else:
+                    im = im.convert('RGB')
+            sw, sh = im.size
+            if not use_contain:
+                a = s['w'] / s['h']
+                if sw / sh > a:
+                    w = max(1, round(sh * a))
+                    x = round((sw - w) / 2)
+                    im = im.crop((x, 0, x + w, sh))
+                else:
+                    h = max(1, round(sw / a))
+                    y = round((sh - h) * 0.25)
+                    im = im.crop((0, y, sw, y + h))
+                sw, sh = im.size
+            f = min(1, s['w'] / 24 / sw, s['h'] / 24 / sh)
+            pxw, pxh = max(1, round(sw * f)), max(1, round(sh * f))
+            if (pxw, pxh) != im.size:
+                im = im.resize((pxw, pxh), Image.Resampling.LANCZOS)
+            b = io.BytesIO()
+            im.save(b, 'JPEG', quality=92 if multi else 86)
+        except Exception as e:
+            messages.append('넣지 못한 사진: %s (읽지 못함: %s)' % (name, e))
+            continue
+        binid = 'image%d' % nextbin
+        nextbin += 1
+        href = 'BinData/%s.jpg' % binid
+        pkg.changed[href] = b.getvalue()
+        etree.SubElement(manifest, '{%s}item' % etree.QName(manifest).namespace,
+                         dict(id=binid, href=href, **{'media-type': 'image/jpeg', 'isEmbeded': '1'}))
+        pic, pic_w, pic_h = _photo_pic(ctx, s, binid, pxw, pxh, contain)
+        p = s['p']
+        texts = [t for r in p.findall(P('run')) for t in r.findall(P('t'))]
+        if multi:
+            _photo_blank(p)
+            cp_id = next((r.get('charPrIDRef') for r in p.findall(P('run')) if r.findall(P('t'))), None) or '0'
+            center_pp = hed.clean_center_para(p.get('paraPrIDRef'))
+            p.set('paraPrIDRef', center_pp)
+            strip_lineseg(p)
+            bf_id = hed.borderless()
+            ntbl_w = max(s['w'], pic_w + 120)
+            ntbl_h = pic_h + 80
+            ctx.z += 1
+            ntbl = etree.Element(P('tbl'), attrib=dict(
+                id=ctx.newid(), zOrder=str(ctx.z), numberingType='TABLE',
+                textWrap='TOP_AND_BOTTOM', textFlow='BOTH_SIDES', lock='0',
+                dropcapstyle='None', pageBreak='CELL', repeatHeader='0',
+                rowCnt='1', colCnt='1', cellSpacing='0', borderFillIDRef=bf_id, noAdjust='0'
+            ))
+            etree.SubElement(ntbl, P('sz'), dict(width=str(ntbl_w), widthRelTo='ABSOLUTE', height=str(ntbl_h), heightRelTo='ABSOLUTE', protect='0'))
+            etree.SubElement(ntbl, P('pos'), dict(
+                treatAsChar='1', affectLSpacing='0', flowWithText='1', allowOverlap='0', holdAnchorAndSO='0',
+                vertRelTo='PARA', horzRelTo='PARA', vertAlign='TOP', horzAlign='LEFT', vertOffset='0', horzOffset='0'
+            ))
+            etree.SubElement(ntbl, P('outMargin'), dict(left='0', right='0', top='40', bottom='20'))
+            etree.SubElement(ntbl, P('inMargin'), dict(left='60', right='60', top='40', bottom='40'))
+            ntr = etree.SubElement(ntbl, P('tr'))
+            ntc = etree.SubElement(ntr, P('tc'), dict(name='', header='0', hasMargin='1', protect='0', editable='0', dirty='0', borderFillIDRef=bf_id))
+            nsub = etree.SubElement(ntc, P('subList'), dict(
+                id='', textDirection='HORIZONTAL', lineWrap='BREAK', vertAlign='CENTER',
+                linkListIDRef='0', linkListNextIDRef='0', textWidth='0', textHeight='0', hasTextRef='0', hasNumRef='0'
+            ))
+            nip = etree.SubElement(nsub, P('p'), dict(id='0', paraPrIDRef=center_pp, styleIDRef='0', pageBreak='0', columnBreak='0', merged='0'))
+            nir = etree.SubElement(nip, P('run'), dict(charPrIDRef=cp_id))
+            nir.append(pic)
+            etree.SubElement(nir, P('t'))
+            etree.SubElement(ntc, P('cellAddr'), dict(colAddr='0', rowAddr='0'))
+            etree.SubElement(ntc, P('cellSpan'), dict(colSpan='1', rowSpan='1'))
+            etree.SubElement(ntc, P('cellSz'), dict(width=str(ntbl_w), height=str(ntbl_h)))
+            etree.SubElement(ntc, P('cellMargin'), dict(left='60', right='60', top='40', bottom='40'))
+            texts[0].addprevious(ntbl)
+            if s['tc'] is not None:
+                host_sub = s['tc'].find(P('subList'))
+                if host_sub is not None and host_sub.get('vertAlign') == 'CENTER':
+                    host_sub.set('vertAlign', 'TOP')
+            outer_p = _ancestor(s['tc'], 'p')
+            if outer_p is not None:
+                strip_lineseg(outer_p)
+        else:
+            texts[0].addprevious(pic)
+            _photo_blank(p)
+        if s['grow'] > 0 and s['tc'] is not None:
+            c = s['tc']
+            tb = c.getparent().getparent()
+            row = _photo_num(c.find(P('cellAddr')), 'rowAddr')
+            grows[tb][row] = max(grows[tb].get(row, 0), s['grow'])
+            outer_p = _ancestor(c, 'p')
+            if outer_p is not None:
+                strip_lineseg(outer_p)
+        count += 1
+        messages.append('%s ← %s (칸 설명: %s)' % (s['label'], name, s['hint'] or '없음'))
+    if not count:
+        raise HwpError('넣은 사진이 없습니다.\n' + '\n'.join(messages))
+    for tb, growth in grows.items():
+        for c in tb.findall(P('tr') + '/' + P('tc')):
+            row = _photo_num(c.find(P('cellAddr')), 'rowAddr')
+            add = sum(v for r, v in growth.items() if row <= r < row + tc_span(c)[1])
+            sz = c.find(P('cellSz'))
+            if sz is not None and add:
+                sz.set('height', str(_photo_num(sz, 'height') + add))
+        sz = tb.find(P('sz'))
+        if sz is not None:
+            sz.set('height', str(_photo_num(sz, 'height') + sum(growth.values())))
+    photo_tables = {s['tc'].getparent().getparent() for s in ctx.slots if s['tc'] is not None}
+    for tb in photo_tables:
+        height = _photo_num(tb.find(P('sz')), 'height')
+        limit = ctx.limit(tb.getroottree().getroot())
+        base_h = orig_tbl_h.get(tb, 0)
+        has_multi = any(s.get('multi_para') for s in ctx.slots if s['tc'] is not None and s['tc'].getparent().getparent() is tb)
+        allowed = (limit + 9500) if (base_h > limit or has_multi) else limit
+        if height > allowed:
+            raise HwpError('사진 표 높이 %d가 쪽 안 허용 높이 %d보다 커서 저장하지 않았습니다.' % (height, limit))
+    for name, root in ctx.roots.items():
+        pkg.put_xml(name, root)
+    hed.save()
+    pkg.put_xml('Contents/content.hpf', hpf)
+    # 구조 점검을 통과한 새 파일만 결과 경로로 옮긴다.
+    import tempfile
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(suffix='.hwpx', dir=os.path.dirname(os.path.abspath(out)))
+    os.close(fd)
+    try:
+        pkg.save(tmp)
+        result = check(tmp, quiet=True)
+        if '파일 구조: 이상 없음' not in result:
+            raise HwpError('사진 결과의 파일 구조 점검에서 멈췄습니다.\n' + result)
+        os.replace(tmp, out)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    summary = '사진 %d장을 넣었습니다. 자리 %d곳 → %d곳(늘림 %d곳, 지움 %d곳).\n%s\n결과: %s' % (count, before, after, max(0, after - before), max(0, before - after), '\n'.join(messages), out)
+    if count < after:
+        summary += '\n사진이 모자라 빈 자리: ' + ', '.join(s['label'] for s in ctx.slots[count:])
+    print(summary)
+    return summary
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description='한글(HWPX) 문서 자동 작성 엔진 v%s' % VERSION)
     sp = ap.add_subparsers(dest='cmd')
@@ -4424,6 +5929,12 @@ def main(argv=None):
     f.add_argument('-o', '--out', required=True)
     c = sp.add_parser('check', help='결과 점검')
     c.add_argument('hwpx')
+    ph = sp.add_parser('photos', help='사진 자리에 사진 넣기')
+    ph.add_argument('hwpx')
+    ph.add_argument('sources', nargs='+')
+    ph.add_argument('--contain', action='store_true')
+    ph.add_argument('--keep', action='store_true')
+    ph.add_argument('-o', '--out', required=True)
     t = sp.add_parser('text', help='글자 꺼내기(.hwpx/.hwp)')
     t.add_argument('file')
     args = ap.parse_args(argv)
@@ -4438,6 +5949,8 @@ def main(argv=None):
             fill(args.hwpx, args.values, args.out)
         elif args.cmd == 'check':
             check(args.hwpx)
+        elif args.cmd == 'photos':
+            photos(args.hwpx, args.sources, args.out, args.contain, args.keep)
         elif args.cmd == 'text':
             text(args.file)
         else:

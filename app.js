@@ -4,6 +4,7 @@
  */
 import { loadEngine, runEngine } from './engine/engine.js';
 import { SITE, connectAI, refs, pasteAI, cleanPasted, flatAnswer, aiErrorText, firstPrompt, answerPrompt, fixPrompt, editPrompt, readAnswer } from './ai.js';
+import { checkNumbers } from './numcheck.js';
 
 // HG(개인정보 가리개 기능)는 lib/masker/core.js가 전역으로 만든다(classic script의 const라 window.HG는 없음)
 const $ = s => document.querySelector(s);
@@ -887,6 +888,7 @@ async function freeze() {
     request: mask($('#req').value),
     mats: st.mats.map(m => ({ name: mask(m.name), text: mask(m.text) })),
     photoCaps: st.photos.map(p => mask(p.caption.trim())),
+    answers: [], wishes: [], refills: [],
   };
 }
 
@@ -1084,6 +1086,8 @@ async function make() {
   const fill = st.frozen.fill;
   try {
     const answers = st.qa.questions.length ? collectAnswers() : [];
+    const maskA = answers.length ? maskMore(answers.map(a => a.choice)) : (t => t);
+    st.frozen.answers = answers.map(a => (a.label ? a.label + ': ' : '') + maskA(a.choice));
     let body = null;
     // 추천만 골랐으면 미리 쓰던 답을 쓴다(그 답이 이미 멈췄거나 실패했으면 아래에서 새로 부탁)
     if (answers.every(a => a.isRec) && !call.superseded && !call.failed && !call.ctl.signal.aborted) {
@@ -1096,8 +1100,7 @@ async function make() {
     }
     if (!body) {
       if (!call.done) { call.superseded = true; call.ctl.abort(); }
-      const mask = maskMore(answers.map(a => a.choice));
-      const prompt = await answerPrompt(aiCtx(), answers.map(a => ({ label: a.label, choice: mask(a.choice) })));
+      const prompt = await answerPrompt(aiCtx(), answers.map(a => ({ label: a.label, choice: maskA(a.choice) })));
       const L = isPaste() ? '고르신 대로 쓴 AI 답을 기다리는 중' : '고르신 대로 AI가 쓰는 중 (보통 20초~1분)';
       const text = await askAI(prompt, L, progress(L));
       body = readAnswer(text, fill, true).body;
@@ -1368,6 +1371,8 @@ function holes() {
     if (/^\[\/표\]/.test(line)) inTable = false;
     if (!/○○/.test(line) || /^\s*\/\//.test(line)) return;
     let m;
+    // 바꾸기 줄은 바꾼 뒤 글자에 ○○가 남았을 때만 묻는다(양식 쪽 글자의 ○○는 자리 표시)
+    if ((m = line.match(/^@바꾸기:.*?=>\s*(.*)$/)) && !/○○/.test(m[1])) return;
     if ((m = line.match(/^@제목:\s*(.*)$/))) out.push({ i, kind: 'title', label: '제목', value: back(m[1]).replace(/\\n/g, ' / ') });
     else if ((m = line.match(/^@바꾸기:\s*(.*?)\s*=>\s*(.*)$/))) out.push({ i, kind: 'swap', from: m[1], label: '머리 글자', value: back(m[2]) });
     else out.push({ i, kind: 'line', label: inTable ? '표 한 줄 (칸은 | 로 나눔)' : '', value: back(line) });
@@ -1375,11 +1380,92 @@ function holes() {
   return out;
 }
 
+function renderNumCheck() {
+  const box = $('#num-box');
+  const f = st.frozen, res = st.result;
+  if (!box || !f || !res || f.fill) {
+    if (box) box.hidden = true;
+    return;
+  }
+  const back = t => HG.restoreText(String(t || ''), f.map).text;
+  const sources = [
+    f.request || '',
+    ...(f.mats || []).map(m => m.text || ''),
+    ...(f.answers || []),
+    ...(f.photoCaps || []),
+    ...(f.wishes || []),
+    ...(f.refills || []),
+  ].filter(Boolean);
+  const nc = checkNumbers({ outline: String(res.body || ''), sources });
+  box.hidden = false;
+
+  const head = $('#num-head');
+  head.classList.toggle('bad', nc.unknown.length > 0);
+  if (nc.total === 0) {
+    head.textContent = '문서에 대조할 숫자가 없습니다.';
+  } else if (nc.unknown.length === 0) {
+    head.textContent = `숫자 ${nc.total}개를 메모와 대조했습니다. 메모에 없는 숫자 0개`;
+  } else {
+    head.textContent = `숫자 ${nc.total}개 중 ${nc.unknown.length}개는 메모에서 못 찾았습니다`;
+  }
+
+  const makeTable = (rows, mode) => {
+    if (!rows.length) return null;
+    return el('table', { class: 'numcheck-tbl' },
+      el('tbody', null, ...rows.map(x => {
+        if (mode === 'unknown') {
+          return el('tr', null,
+            el('th', { scope: 'row', text: x.text }),
+            el('td', null,
+              x.how ? el('span', { class: 'numcheck-why', text: x.how }) : null,
+              el('span', { class: 'numcheck-line', text: back(x.line) }),
+            ),
+          );
+        }
+        if (mode === 'computed') {
+          return el('tr', null,
+            el('th', { scope: 'row', text: x.text }),
+            el('td', { text: x.how }),
+          );
+        }
+        return el('tr', null,
+          el('th', { scope: 'row', text: x.text }),
+          el('td', null, el('span', { class: 'numcheck-line', text: back(x.line) })),
+        );
+      })),
+    );
+  };
+
+  // 같은 셈이 여러 번 나오면 한 번만 보이고, 달력·날짜 확인은 셈 아래로 보낸다
+  const isDate = x => /달력|오늘 날짜|매주/.test(x.how || '');
+  const uniq = nc.computed.filter((x, i, a) => a.findIndex(y => y.text === x.text && y.how === x.how) === i);
+  const calc = [...uniq.filter(x => !isDate(x)), ...uniq.filter(isDate)];
+  const groups = [];
+  if (nc.unknown.length) {
+    groups.push(el('details', { class: 'numcheck-grp bad', open: true },
+      el('summary', { text: `근거를 못 찾음 ${nc.unknown.length}개` }),
+      makeTable(nc.unknown, 'unknown'),
+    ));
+  }
+  if (nc.total > 0) {
+    groups.push(el('details', { class: 'numcheck-grp' },
+      el('summary', { text: `메모에 있음 ${nc.inMemo.length}개` }),
+      makeTable(nc.inMemo, 'inMemo'),
+    ));
+    groups.push(el('details', { class: 'numcheck-grp' },
+      el('summary', { text: `계산한 값 ${nc.computed.length}개` }),
+      makeTable(calc, 'computed'),
+    ));
+  }
+  $('#num-groups').replaceChildren(...groups);
+}
+
 function renderResult() {
   const f = st.frozen, res = st.result;
   $('#r-title').textContent = docTitle();
   const facts = [res.pages ? `약 ${res.pages}쪽` : '', res.photoCount ? `사진 ${res.photoCount}장` : '', st.form.isDefault ? '기본 보고서 틀' : '올린 양식 모양'];
   $('#r-facts').textContent = facts.filter(Boolean).join(' · ');
+  renderNumCheck();
   $('#pages').replaceChildren(...(res.urls || []).map((u, i) => {
     const fig = el('figure', { class: 'page' },
       el('div', { class: 'sheet' }, el('img', { src: u, alt: (i + 1) + '쪽 미리보기' })), el('figcaption', { text: (i + 1) + '쪽' }));
@@ -1454,6 +1540,7 @@ $('#refill').addEventListener('click', async () => {
     const r = await buildOnce(body);
     if (!r.bytes) throw new Error(cleanLog(r.log) || '다시 만들지 못했습니다.');
     keepPrev();
+    f.refills = (f.refills || []).concat(vals.filter(Boolean).map(mask));
     st.result = { body: r.body, built: r.bytes, log: r.log };
     await finalize();
     sayDone('고친 내용으로 다시 만들었습니다.');
@@ -1511,6 +1598,7 @@ $('#ask-fix').addEventListener('click', async () => {
     const text = await askAI(await editPrompt(aiCtx(), bodyText(st.result.body), mask(wish)), L, progress(L));
     const body = readAnswer(text, st.frozen.fill, true).body;
     if (!body) throw { code: 'unreadable' };
+    st.frozen.wishes = (st.frozen.wishes || []).concat(mask(wish));
     $('#wish').value = '';
     await buildAndShow(body, true, true);
     sayDone('고쳤습니다. 미리보기를 확인해 주세요.');
